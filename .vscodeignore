@@ -1,0 +1,7 @@
+.vscode/**
+.dev/**
+scripts/**
+src/**
+out/test/**
+**/*.map
+tsconfig.json

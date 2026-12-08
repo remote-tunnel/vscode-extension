@@ -1,0 +1,5 @@
+node_modules/
+out/
+*.vsix
+# Local debugging artifacts: VS Code Server, connection token and logs. Never committed.
+.dev/
