@@ -1,4 +1,4 @@
-# vscode-remote-tunnel
+# vscode-extension
 
 An editor extension that opens remote windows through a self-hosted
 [remote-tunnel](https://github.com/remote-tunnel/remote-tunnel) server: pick a machine or a

@@ -6,7 +6,7 @@
   "publisher": "vstunnel",
   "repository": {
     "type": "git",
-    "url": "https://github.com/remote-tunnel/vscode-remote-tunnel"
+    "url": "https://github.com/remote-tunnel/vscode-extension"
   },
   "private": true,
   "license": "Apache-2.0",
