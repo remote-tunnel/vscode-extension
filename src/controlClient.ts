@@ -32,6 +32,10 @@ export interface ServeParams {
 	/** Extensions of this project, ignored by the CLI. See controlproto.ServeParams. */
 	readonly vst_version?: string;
 	readonly vst_release?: string;
+	/** The editor's serverApplicationName (code-server, codium-server, cursor-server...). */
+	readonly vst_server_app?: string;
+	/** Antigravity IDE's own version (ideVersion), which keys its server downloads. */
+	readonly vst_ide_version?: string;
 }
 
 interface Message {

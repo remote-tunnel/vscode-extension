@@ -9,7 +9,10 @@ self-hosted tunnel server from the sibling repository `../remote-tunnel` (Go ser
 agent and operator). It relies on the `resolvers` **proposed API**, so the editor must run
 it with `--enable-proposed-api=vstunnel.vstunnel-remote` (or list it under
 `enable-proposed-api` in `argv.json`). It targets VSCodium / Code - OSS first and is
-tested with the official VS Code (engine `^1.140.0`).
+tested with the official VS Code; Cursor (VS Code 1.147 based) and Antigravity IDE (1.107
+based) work too, which is why the engine is `^1.107.0`: keep `@types/vscode` at that
+version so newer APIs do not slip in, and check `vscode.proposed.resolvers.d.ts` against
+that release before changing it.
 
 ## Commands
 
@@ -40,7 +43,11 @@ node --test --test-name-pattern 'connectionTokenFor' out/test/controlClient.test
 
 Activation is `onResolveRemoteAuthority:vstunnel`. A remote window's authority is
 `vstunnel+<name>` (lowercase only, see `authority.ts`), so
-`vscode-remote://vstunnel+<tunnel-id>/<path>` opens a folder directly. `extension.ts`
+`vscode-remote://vstunnel+<tunnel-id>/<path>` opens a folder directly. `vstunnel+<name>.<hex>`
+also names the server and optionally a token (lowercase hex of
+`{"server", "token"}` JSON, matching `ConnectURI` in the Go operator); it may hold a
+credential, so only `describeAuthority` goes into logs, errors and the label formatter
+registered per authority. `extension.ts`
 resolves it to a `vscode.ManagedResolvedAuthority` whose factory opens one server socket
 per connection:
 
@@ -53,8 +60,10 @@ per connection:
 3. `controlClient.ts`: the VS Code CLI control protocol, msgpack RPC with no length
    prefix, mirroring `cli/src/tunnels/protocol.rs` in microsoft/vscode, compatible with
    both `code tunnel` and the Go agent. `serve` asks the host to start the server
-   matching `vscode.env.appCommit`/`appQuality`. The extra `vst_version` / `vst_release`
-   fields let the agent find VSCodium builds and are ignored by the CLI. Server traffic
+   matching `vscode.env.appCommit`/`appQuality`. The extra `vst_*` fields, ignored by
+   the CLI, come from the editor's product.json: `vst_server_app`
+   (serverApplicationName) tells the agent which distribution's server to fetch;
+   `vst_version` / `vst_release` find VSCodium builds, `vst_ide_version` Antigravity's. Server traffic
    then flows as `servermsg`/`serverclose`. The connection token is
    `connectionTokenFor(tunnelId)` (base64url SHA-256 of the tunnel id, `a`-prefixed if it
    starts with `-`), the same value the host gives the server.
@@ -62,6 +71,9 @@ per connection:
    control connection as a `vscode.ManagedMessagePassing`, buffering data and end/close
    events that arrive before VS Code subscribes. `messagePassing.ts` holds the shared
    `Emitter` and does the same for plain sockets (`wrapSocket`, used by dev targets).
+5. `setupProgress.ts` turns the host's `serverlog` lines (download progress such as
+   `Downloaded 150 of 200 MB (75%)`, server start) into one progress notification per
+   authority while server sockets open; no notification when the host reports nothing.
 
 Errors decide how the editor retries: VS Code re-resolves a `TemporarilyNotAvailable`
 authority at once and repeatedly, so the resolver backs off exponentially from the
