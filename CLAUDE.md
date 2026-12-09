@@ -39,6 +39,10 @@ node --test --test-name-pattern 'connectionTokenFor' out/test/controlClient.test
   from `../remote-tunnel`). Changes to `serverApi`, `tunnelConnection` or `controlClient`
   should keep that test passing.
 
+CI (`.github/workflows/ci.yml`) runs `npm test` and that end-to-end test against
+remote-tunnel's `main`, so a protocol change that needs both repositories fails here until
+the Go side is merged.
+
 ## Architecture
 
 Activation is `onResolveRemoteAuthority:vstunnel`. A remote window's authority is

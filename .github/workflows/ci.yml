@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Run by hand after a change to remote-tunnel, whose main the e2e job tests against.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Compiles with tsc, then runs node --test on out/test.
+      - run: npm test
+
+  e2e:
+    name: End-to-end with remote-tunnel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: vscode-extension
+      # The server and the agent from remote-tunnel's main branch.
+      - uses: actions/checkout@v7
+        with:
+          repository: remote-tunnel/remote-tunnel
+          path: remote-tunnel
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: vscode-extension/package-lock.json
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: remote-tunnel/go.mod
+          cache-dependency-path: remote-tunnel/go.sum
+      - name: Compile the extension
+        working-directory: vscode-extension
+        run: |
+          npm ci
+          npm run compile
+      # Runs this extension's tunnel code against the real server and agent. The test
+      # skips itself when it finds no extension, so a skip fails the job.
+      - name: TestEndToEndWithTheExtension
+        working-directory: remote-tunnel
+        env:
+          REMOTE_TUNNEL_EXTENSION_DIR: ${{ github.workspace }}/vscode-extension
+        run: |
+          set -o pipefail
+          go test -race -v -run 'TestEndToEndWithTheExtension$' ./internal/agent | tee "$RUNNER_TEMP/e2e.log"
+          if ! grep -q -- '--- PASS: TestEndToEndWithTheExtension' "$RUNNER_TEMP/e2e.log"; then
+            echo "TestEndToEndWithTheExtension did not pass"
+            exit 1
+          fi
