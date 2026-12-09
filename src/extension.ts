@@ -1,8 +1,18 @@
 import * as vscode from 'vscode';
-import { AUTHORITY_PREFIX, buildAuthority, isValidName, parseAuthority } from './authority';
+import {
+	AUTHORITY_PREFIX,
+	buildAuthority,
+	buildLink,
+	describeAuthority,
+	isValidName,
+	parseAuthority,
+	sameServer,
+	type Authority,
+} from './authority';
 import { connectionTokenFor } from './controlClient';
 import { connectEndpoint } from './messagePassing';
 import { errorMessage, ServerApi } from './serverApi';
+import { SetupProgress } from './setupProgress';
 import { describeEndpoint, parseTargets, type Target } from './targets';
 import { TunnelConnection, TunnelUnavailableError, type Log, type ServerBuild } from './tunnelConnection';
 
@@ -23,15 +33,46 @@ function serverUrl(): string {
 	return (vscode.workspace.getConfiguration('vstunnel').get<string>('serverUrl') ?? '').trim();
 }
 
-async function serverApi(secrets: vscode.SecretStorage): Promise<ServerApi | undefined> {
-	const url = serverUrl();
+/** The token for the server in vstunnel.serverUrl. */
+async function signedInToken(secrets: vscode.SecretStorage): Promise<string | undefined> {
 	// The token stored by Sign In wins. The environment variable lets automated runs and
 	// throwaway editor profiles connect without signing in.
-	const token = (await secrets.get(TOKEN_SECRET)) || process.env.VSTUNNEL_TOKEN?.trim();
+	return (await secrets.get(TOKEN_SECRET)) || process.env.VSTUNNEL_TOKEN?.trim() || undefined;
+}
+
+async function serverApi(secrets: vscode.SecretStorage): Promise<ServerApi | undefined> {
+	const url = serverUrl();
+	const token = await signedInToken(secrets);
 	if (!url || !token) {
 		return undefined;
 	}
 	return new ServerApi(url, token);
+}
+
+/**
+ * The server an authority names, with the token it carries; without either, the server
+ * signed in to and its token.
+ */
+async function serverApiFor(secrets: vscode.SecretStorage, authority: Authority): Promise<ServerApi> {
+	if (authority.server === undefined) {
+		const api = await serverApi(secrets);
+		if (!api) {
+			throw vscode.RemoteAuthorityResolverError.NotAvailable(
+				'Not signed in. Set vstunnel.serverUrl and run "VS Tunnel: Sign In".',
+				true,
+			);
+		}
+		return api;
+	}
+	const token =
+		authority.token ?? (sameServer(authority.server, serverUrl()) ? await signedInToken(secrets) : undefined);
+	if (!token) {
+		throw vscode.RemoteAuthorityResolverError.NotAvailable(
+			`No access token for ${authority.server}: the link carries none, and you are not signed in to that server.`,
+			true,
+		);
+	}
+	return new ServerApi(authority.server, token);
 }
 
 async function readConnectionToken(target: Target): Promise<string | undefined> {
@@ -51,22 +92,25 @@ async function editorBuild(): Promise<ServerBuild> {
 			true,
 		);
 	}
-	// VSCodium publishes its servers under the editor version followed by a release
-	// number, which only product.json carries.
-	let release: string | undefined;
+	// product.json tells the host which editor this is (serverApplicationName) and
+	// carries what some distributions key their server downloads by: VSCodium's release
+	// number, Antigravity IDE's own version.
+	let product: { release?: unknown; serverApplicationName?: unknown; ideVersion?: unknown } = {};
 	try {
 		const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(vscode.Uri.file(vscode.env.appRoot), 'product.json'));
-		const product = JSON.parse(new TextDecoder().decode(bytes)) as { release?: unknown };
-		release = typeof product.release === 'string' ? product.release : undefined;
+		product = JSON.parse(new TextDecoder().decode(bytes)) as typeof product;
 	} catch {
-		// Not every distribution has one.
+		// The host then falls back to its default server.
 	}
+	const text = (value: unknown) => (typeof value === 'string' && value !== '' ? value : undefined);
 	return {
 		commit_id: commit,
 		quality: vscode.env.appQuality ?? 'stable',
 		extensions: [],
 		vst_version: vscode.version.replace(/-insider$/, ''),
-		vst_release: release,
+		vst_release: text(product.release),
+		vst_server_app: text(product.serverApplicationName),
+		vst_ide_version: text(product.ideVersion),
 	};
 }
 
@@ -104,6 +148,8 @@ async function resolveDirect(name: string, target: Target, log: vscode.LogOutput
 class Resolver {
 	/** The live tunnel connection of each authority, replaced when VS Code reconnects. */
 	private readonly connections = new Map<string, TunnelConnection>();
+	/** How the editor labels each resolved authority, registered once per authority. */
+	private readonly labels = new Map<string, vscode.Disposable>();
 
 	constructor(
 		private readonly secrets: vscode.SecretStorage,
@@ -111,16 +157,21 @@ class Resolver {
 	) {}
 
 	async resolve(authority: string, context: vscode.RemoteAuthorityResolverContext): Promise<vscode.ResolverResult> {
-		this.log.info(`resolve ${authority} (attempt ${context.resolveAttempt})`);
-		let name: string;
+		// The authority may carry a token: log and show only its description.
+		let parsed: Authority;
 		try {
-			name = parseAuthority(authority);
+			parsed = parseAuthority(authority);
 		} catch (err) {
+			this.log.error(`resolve: ${errorMessage(err)}`);
 			throw vscode.RemoteAuthorityResolverError.NotAvailable(errorMessage(err), true);
 		}
-		const target = readTargets(this.log).get(name);
+		const description = describeAuthority(parsed);
+		this.log.info(`resolve ${description} (attempt ${context.resolveAttempt})`);
+		this.registerLabel(authority, description);
+		// Development targets are local names; an authority naming a server is always a tunnel.
+		const target = parsed.server === undefined ? readTargets(this.log).get(parsed.name) : undefined;
 		if (target !== undefined) {
-			return resolveDirect(name, target, this.log);
+			return resolveDirect(parsed.name, target, this.log);
 		}
 		// VS Code retries a temporarily unavailable authority immediately and repeatedly,
 		// so back off here.
@@ -128,16 +179,32 @@ class Resolver {
 			const delay = Math.min(1000 * 2 ** (context.resolveAttempt - 2), MAX_RETRY_DELAY_MS);
 			await new Promise((resolve) => setTimeout(resolve, delay));
 		}
-		return this.resolveTunnel(authority, name);
+		return this.resolveTunnel(authority, parsed, description);
 	}
 
-	private async resolveTunnel(authority: string, tunnelId: string): Promise<vscode.ResolverResult> {
-		const api = await serverApi(this.secrets);
-		if (!api) {
-			throw vscode.RemoteAuthorityResolverError.NotAvailable(
-				'Not signed in. Set vstunnel.serverUrl and run "VS Tunnel: Sign In".',
-				true,
-			);
+	/** Shows the tunnel instead of the raw authority, which may hold a token, in titles and lists. */
+	private registerLabel(authority: string, description: string): void {
+		if (this.labels.has(authority)) {
+			return;
+		}
+		this.labels.set(
+			authority,
+			vscode.workspace.registerResourceLabelFormatter({
+				scheme: 'vscode-remote',
+				authority,
+				formatting: { label: '${path}', separator: '/', workspaceSuffix: `VS Tunnel: ${description}` },
+			}),
+		);
+	}
+
+	private async resolveTunnel(authority: string, parsed: Authority, description: string): Promise<vscode.ResolverResult> {
+		const tunnelId = parsed.name;
+		let api: ServerApi;
+		try {
+			api = await serverApiFor(this.secrets, parsed);
+		} catch (err) {
+			this.log.error(`[${description}] ${errorMessage(err)}`);
+			throw err;
 		}
 		const build = await editorBuild();
 
@@ -145,12 +212,12 @@ class Resolver {
 		// must not hold up the reconnection.
 		void this.connections.get(authority)?.dispose().catch(() => {});
 		this.connections.delete(authority);
-		const log: Log = (level, message) => this.log[level](`[${tunnelId}] ${message}`);
+		const log: Log = (level, message) => this.log[level](`[${description}] ${message}`);
 		let connection: TunnelConnection;
 		try {
 			connection = await TunnelConnection.connect(api, tunnelId, log);
 		} catch (err) {
-			this.log.error(`[${tunnelId}] ${errorMessage(err)}`);
+			this.log.error(`[${description}] ${errorMessage(err)}`);
 			if (err instanceof TunnelUnavailableError && !err.retryable) {
 				throw vscode.RemoteAuthorityResolverError.NotAvailable(err.message, true);
 			}
@@ -158,17 +225,28 @@ class Resolver {
 		}
 		this.connections.set(authority, connection);
 
+		// The first connection may wait minutes for the host to download the server.
+		const progress = new SetupProgress((task) => {
+			void vscode.window.withProgress(
+				{ location: vscode.ProgressLocation.Notification, title: `VS Tunnel: ${description}` },
+				task,
+			);
+		});
 		let socketCount = 0;
 		return new vscode.ManagedResolvedAuthority(async () => {
 			const id = ++socketCount;
-			this.log.info(`[${tunnelId}#${id}] opening a server socket`);
-			const socket = await connection.openServerSocket(build);
-			socket.onDidClose((err) => this.log.info(`[${tunnelId}#${id}] closed${err ? `: ${err.message}` : ''}`));
+			this.log.info(`[${description}#${id}] opening a server socket`);
+			const socket = await progress.track((onLine) => connection.openServerSocket(build, onLine));
+			socket.onDidClose((err) => this.log.info(`[${description}#${id}] closed${err ? `: ${err.message}` : ''}`));
 			return socket;
 		}, connectionTokenFor(tunnelId));
 	}
 
 	async dispose(): Promise<void> {
+		for (const label of this.labels.values()) {
+			label.dispose();
+		}
+		this.labels.clear();
 		const connections = [...this.connections.values()];
 		this.connections.clear();
 		await Promise.all(connections.map((connection) => connection.dispose().catch(() => {})));
@@ -271,6 +349,77 @@ async function pickAndConnect(secrets: vscode.SecretStorage, log: vscode.LogOutp
 	});
 }
 
+interface TokenChoice extends vscode.QuickPickItem {
+	readonly includeToken: boolean;
+}
+
+/** Copies a link that opens a tunnel's folder, naming the server and optionally carrying the token. */
+async function copyLink(secrets: vscode.SecretStorage): Promise<void> {
+	const url = serverUrl();
+	const token = await signedInToken(secrets);
+	if (!url || !token) {
+		void vscode.window.showWarningMessage('Not signed in. Run "VS Tunnel: Sign In" first.');
+		return;
+	}
+	let tunnels: TargetItem[];
+	try {
+		tunnels = (await new ServerApi(url, token).listTunnels())
+			.filter((tunnel) => isValidName(tunnel.tunnelId))
+			.map((tunnel) => ({
+				label: tunnel.tunnelId,
+				description: tunnel.online ? 'online' : 'offline',
+				detail: tunnel.name,
+				target: tunnel.tunnelId,
+			}));
+	} catch (err) {
+		void vscode.window.showErrorMessage(`Listing tunnels failed: ${errorMessage(err)}`);
+		return;
+	}
+	if (tunnels.length === 0) {
+		void vscode.window.showWarningMessage('No tunnels yet. Start an agent with -vscode on the machine to connect to.');
+		return;
+	}
+	const picked = await vscode.window.showQuickPick(tunnels, { placeHolder: 'Select the tunnel to link to' });
+	if (picked === undefined) {
+		return;
+	}
+	const path = await vscode.window.showInputBox({
+		title: 'VS Tunnel: Copy Link',
+		prompt: `Absolute path of the folder to open on ${picked.target}`,
+		value: '/',
+		ignoreFocusOut: true,
+		validateInput: (value) => (value.startsWith('/') ? undefined : 'Enter an absolute path.'),
+	});
+	if (path === undefined) {
+		return;
+	}
+	const choice = await vscode.window.showQuickPick<TokenChoice>(
+		[
+			{
+				label: 'Include My Access Token',
+				detail: 'Opens without signing in. Anyone who gets the link can act as you on the server.',
+				includeToken: true,
+			},
+			{
+				label: 'Without a Token',
+				detail: `Whoever opens the link must be signed in to ${url}.`,
+				includeToken: false,
+			},
+		],
+		{ placeHolder: 'Put your access token into the link?' },
+	);
+	if (choice === undefined) {
+		return;
+	}
+	const authority = buildAuthority(picked.target, url, choice.includeToken ? token : undefined);
+	await vscode.env.clipboard.writeText(buildLink(vscode.env.uriScheme, authority, path));
+	void vscode.window.showInformationMessage(
+		choice.includeToken
+			? `Link to ${picked.target} copied. It contains your access token: share it only with people who may use your account.`
+			: `Link to ${picked.target} copied.`,
+	);
+}
+
 let resolver: Resolver | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -283,6 +432,7 @@ export function activate(context: vscode.ExtensionContext): void {
 			resolve: (authority, resolverContext) => active.resolve(authority, resolverContext),
 		}),
 		vscode.commands.registerCommand('vstunnel.connect', () => pickAndConnect(context.secrets, log)),
+		vscode.commands.registerCommand('vstunnel.copyLink', () => copyLink(context.secrets)),
 		vscode.commands.registerCommand('vstunnel.signIn', () => signIn(context.secrets)),
 		vscode.commands.registerCommand('vstunnel.signOut', async () => {
 			await context.secrets.delete(TOKEN_SECRET);

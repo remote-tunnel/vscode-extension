@@ -63,6 +63,8 @@ async function main(): Promise<Record<string, unknown>> {
 		extensions: [],
 		vst_version: '1.2.3',
 		vst_release: '45',
+		vst_server_app: 'antigravity-ide-server',
+		vst_ide_version: '2.10.0',
 	};
 	const intact: boolean[] = [];
 	for (let i = 0; i < 2; i++) {

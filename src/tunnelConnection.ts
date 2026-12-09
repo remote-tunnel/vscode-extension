@@ -79,10 +79,16 @@ export class TunnelConnection {
 		return new TunnelConnection(client, tunnel, log);
 	}
 
-	/** Opens a new VS Code Server socket on the host, starting the server if needed. */
-	async openServerSocket(build: ServerBuild): Promise<MessagePassing> {
+	/**
+	 * Opens a new VS Code Server socket on the host, starting the server if needed.
+	 * onHostLine also receives what the host reports meanwhile, such as download progress.
+	 */
+	async openServerSocket(build: ServerBuild, onHostLine?: (line: string) => void): Promise<MessagePassing> {
 		const stream = await this.client.connectToForwardedPort(CONTROL_PORT);
-		return openServerSocket(stream, build, (line) => this.log('info', `[host] ${line}`));
+		return openServerSocket(stream, build, (line) => {
+			this.log('info', `[host] ${line}`);
+			onHostLine?.(line);
+		});
 	}
 
 	/** Opens a bare control connection, for diagnostics. */

@@ -11,7 +11,7 @@
   "private": true,
   "license": "Apache-2.0",
   "engines": {
-    "vscode": "^1.140.0"
+    "vscode": "^1.107.0"
   },
   "categories": [
     "Other"
@@ -31,6 +31,11 @@
       {
         "command": "vstunnel.connect",
         "title": "Connect to Tunnel...",
+        "category": "VS Tunnel"
+      },
+      {
+        "command": "vstunnel.copyLink",
+        "title": "Copy Link to Tunnel...",
         "category": "VS Tunnel"
       },
       {
@@ -100,7 +105,7 @@
   },
   "devDependencies": {
     "@types/node": "22.x",
-    "@types/vscode": "1.140.0",
+    "@types/vscode": "1.107.0",
     "typescript": "^5.4.0"
   },
   "dependencies": {

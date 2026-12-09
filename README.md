@@ -13,14 +13,18 @@ This project is not affiliated with or endorsed by Microsoft.
 
 ## Requirements
 
-- An editor built from Code - OSS, such as VSCodium or VS Code, version 1.140 or later.
+- An editor built from Code - OSS, version 1.107 or later: VSCodium, VS Code, Cursor or
+  Antigravity IDE. The agent fetches the server of the editor that connects; for all but
+  VSCodium, whose server is free software, its host must have accepted that server's
+  license (`-accept-server-license-terms`, or `spec.vscode.acceptLicenses` of a Workspace).
 - A running `tunnel-server` and a `tunnel-agent` started with `-vscode` on the machine to
   connect to.
 
 ## Usage
 
 1. Build and install the extension (see Development), then enable its proposed API: run
-   **Preferences: Configure Runtime Arguments** and add the extension to `argv.json`:
+   **Preferences: Configure Runtime Arguments** (the same in Cursor and Antigravity IDE)
+   and add the extension to `argv.json`:
 
    ```json
    "enable-proposed-api": ["vstunnel.vstunnel-remote"]
@@ -32,7 +36,23 @@ This project is not affiliated with or endorsed by Microsoft.
 3. Run **VS Tunnel: Connect to Tunnel...** and pick a tunnel.
 
 A remote window has the authority `vstunnel+<tunnel-id>`, so
-`vscode-remote://vstunnel+my-box/home/me/project` opens that folder directly.
+`vscode-remote://vstunnel+my-box/home/me/project` opens that folder directly on the
+server you signed in to.
+
+### Links that name the server and carry a token
+
+An authority can also name the server and carry an access token:
+`vstunnel+<tunnel-id>.<hex>`, where `<hex>` is the lowercase hex encoding of
+`{"server": "https://tunnel.example.com", "token": "<token>"}` (the token is optional).
+Such a link opens without signing in; without a token it uses yours if you are signed in
+to that server. **VS Tunnel: Copy Link to Tunnel...** builds one for a tunnel and folder,
+as `vscode://vscode-remote/<authority>/<path>` (`vscodium://` in VSCodium), which opens
+the remote window when clicked. Workspaces in Kubernetes publish one without a token in
+their `status.uri`.
+
+A token in a link is a credential: the editor keeps the authority in its recently opened
+list and workspace storage, and anyone with the link can use the token until it expires.
+Window titles and the extension's log show only the tunnel and the server's host.
 
 ## Development
 
