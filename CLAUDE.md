@@ -33,6 +33,9 @@ node --test --test-name-pattern 'connectionTokenFor' out/test/controlClient.test
 - `VSTUNNEL_TOKEN=<token> node out/test/e2e/probe.js <server-url> <tunnel-id>` checks a
   deployed tunnel with the extension's own code (lists it, connects through the relay,
   asks the host for its name over the control protocol); it starts no VS Code Server.
+- `TUNNEL_SERVER_BIN=<tunnel-server binary> node --test out/test/serverOidc.test.js`
+  signs in to a real server with the fake identity provider in `src/test/fakeIdp.ts`
+  (skipped without the variable; CI runs it against remote-tunnel's `main`).
 - `out/test/e2e/agentDriver.js` is driven by the Go repository's
   `internal/agent/extension_e2e_test.go`
   (`REMOTE_TUNNEL_EXTENSION_DIR=$PWD/../vscode-extension go test ./internal/agent -run EndToEndWithTheExtension`
@@ -86,8 +89,15 @@ tunnel) becomes `NotAvailable`, which stops the loop.
 
 `targets.ts` handles `vstunnel.dev.targets` (names mapped to already running servers),
 which take precedence over tunnels of the same name. The server URL is the
-`vstunnel.serverUrl` setting; the user's token lives in `SecretStorage` (**Sign In**),
-falling back to the editor's `VSTUNNEL_TOKEN` environment variable.
+`vstunnel.serverUrl` setting. `credentials.ts` picks the credential for it: an OIDC
+session, a token stored by **Sign In**, or the editor's `VSTUNNEL_TOKEN` environment
+variable. `oidc.ts` signs in when the server's `/.well-known/remote-tunnel` names an
+OpenID Connect provider: authorization code flow with PKCE, a loopback redirect on
+127.0.0.1, and `vscode.env.openExternal` with the URL as a **string** (a `Uri` is
+re-encoded and breaks the query). The ID token is the bearer token; it is refreshed
+within a minute of expiry, one refresh at a time (refresh tokens may rotate), and a
+refresh without a new ID token is a failure. The session shows in the Accounts menu
+through an `AuthenticationProvider` (`vstunnel`).
 
 Everything except `extension.ts` has no runtime dependency on the `vscode` module, so it
 can be unit-tested with `node --test` and reused by the e2e scripts; keep it that way

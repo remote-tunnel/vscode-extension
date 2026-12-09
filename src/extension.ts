@@ -10,14 +10,16 @@ import {
 	type Authority,
 } from './authority';
 import { connectionTokenFor } from './controlClient';
+import { Credentials, OIDC_SECRET, SignInExpiredError, type Credential } from './credentials';
 import { connectEndpoint } from './messagePassing';
+import { fetchSignInSettings, signIn as oidcSignIn, type OidcSession, type OidcSettings } from './oidc';
 import { errorMessage, ServerApi } from './serverApi';
 import { SetupProgress } from './setupProgress';
 import { describeEndpoint, parseTargets, type Target } from './targets';
 import { TunnelConnection, TunnelUnavailableError, type Log, type ServerBuild } from './tunnelConnection';
 
 const CONNECT_TIMEOUT_MS = 10_000;
-const TOKEN_SECRET = 'vstunnel.userToken';
+const AUTH_PROVIDER_ID = 'vstunnel';
 const MAX_RETRY_DELAY_MS = 10_000;
 
 function readTargets(log: vscode.LogOutputChannel): Map<string, Target> {
@@ -33,29 +35,35 @@ function serverUrl(): string {
 	return (vscode.workspace.getConfiguration('vstunnel').get<string>('serverUrl') ?? '').trim();
 }
 
-/** The token for the server in vstunnel.serverUrl. */
-async function signedInToken(secrets: vscode.SecretStorage): Promise<string | undefined> {
-	// The token stored by Sign In wins. The environment variable lets automated runs and
-	// throwaway editor profiles connect without signing in.
-	return (await secrets.get(TOKEN_SECRET)) || process.env.VSTUNNEL_TOKEN?.trim() || undefined;
+/** The credential for the server in vstunnel.serverUrl. Throws SignInExpiredError. */
+async function signedIn(credentials: Credentials): Promise<Credential | undefined> {
+	const url = serverUrl();
+	return url ? credentials.current(url) : undefined;
 }
 
-async function serverApi(secrets: vscode.SecretStorage): Promise<ServerApi | undefined> {
-	const url = serverUrl();
-	const token = await signedInToken(secrets);
-	if (!url || !token) {
-		return undefined;
-	}
-	return new ServerApi(url, token);
+async function serverApi(credentials: Credentials): Promise<ServerApi | undefined> {
+	const credential = await signedIn(credentials);
+	return credential ? new ServerApi(serverUrl(), credential.token) : undefined;
 }
 
 /**
  * The server an authority names, with the token it carries; without either, the server
  * signed in to and its token.
  */
-async function serverApiFor(secrets: vscode.SecretStorage, authority: Authority): Promise<ServerApi> {
+async function serverApiFor(credentials: Credentials, authority: Authority): Promise<ServerApi> {
+	try {
+		return await serverApiOrThrow(credentials, authority);
+	} catch (err) {
+		if (err instanceof SignInExpiredError) {
+			throw vscode.RemoteAuthorityResolverError.NotAvailable(err.message, true);
+		}
+		throw err;
+	}
+}
+
+async function serverApiOrThrow(credentials: Credentials, authority: Authority): Promise<ServerApi> {
 	if (authority.server === undefined) {
-		const api = await serverApi(secrets);
+		const api = await serverApi(credentials);
 		if (!api) {
 			throw vscode.RemoteAuthorityResolverError.NotAvailable(
 				'Not signed in. Set vstunnel.serverUrl and run "VS Tunnel: Sign In".',
@@ -65,7 +73,7 @@ async function serverApiFor(secrets: vscode.SecretStorage, authority: Authority)
 		return api;
 	}
 	const token =
-		authority.token ?? (sameServer(authority.server, serverUrl()) ? await signedInToken(secrets) : undefined);
+		authority.token ?? (sameServer(authority.server, serverUrl()) ? (await signedIn(credentials))?.token : undefined);
 	if (!token) {
 		throw vscode.RemoteAuthorityResolverError.NotAvailable(
 			`No access token for ${authority.server}: the link carries none, and you are not signed in to that server.`,
@@ -152,7 +160,7 @@ class Resolver {
 	private readonly labels = new Map<string, vscode.Disposable>();
 
 	constructor(
-		private readonly secrets: vscode.SecretStorage,
+		private readonly credentials: Credentials,
 		private readonly log: vscode.LogOutputChannel,
 	) {}
 
@@ -201,7 +209,7 @@ class Resolver {
 		const tunnelId = parsed.name;
 		let api: ServerApi;
 		try {
-			api = await serverApiFor(this.secrets, parsed);
+			api = await serverApiFor(this.credentials, parsed);
 		} catch (err) {
 			this.log.error(`[${description}] ${errorMessage(err)}`);
 			throw err;
@@ -263,7 +271,8 @@ function isInsecureRemote(url: string): boolean {
 	}
 }
 
-async function signIn(secrets: vscode.SecretStorage): Promise<void> {
+/** Signs in to a server: with its OpenID Connect provider if it has one, else with a token. */
+async function signIn(credentials: Credentials): Promise<void> {
 	const url = await vscode.window.showInputBox({
 		title: 'VS Tunnel: Server URL',
 		prompt: 'Base URL of the tunnel server',
@@ -286,6 +295,20 @@ async function signIn(secrets: vscode.SecretStorage): Promise<void> {
 		}
 	}
 	await vscode.workspace.getConfiguration('vstunnel').update('serverUrl', url.trim(), vscode.ConfigurationTarget.Global);
+	let settings: OidcSettings | undefined;
+	try {
+		settings = await vscode.window.withProgress(
+			{ location: vscode.ProgressLocation.Notification, title: `VS Tunnel: contacting ${serverUrl()}` },
+			() => fetchSignInSettings(serverUrl()),
+		);
+	} catch (err) {
+		void vscode.window.showErrorMessage(`Sign in failed: ${errorMessage(err)}`);
+		return;
+	}
+	if (settings) {
+		await signInWithOidc(credentials, serverUrl(), settings);
+		return;
+	}
 	const token = await vscode.window.showInputBox({
 		title: 'VS Tunnel: Sign In',
 		prompt: `Access token for ${serverUrl()}`,
@@ -302,17 +325,53 @@ async function signIn(secrets: vscode.SecretStorage): Promise<void> {
 		void vscode.window.showErrorMessage(`Sign in failed: ${errorMessage(err)}`);
 		return;
 	}
-	await secrets.store(TOKEN_SECRET, token.trim());
+	await credentials.storeToken(token.trim());
 	void vscode.window.showInformationMessage(`Signed in to ${serverUrl()}.`);
+}
+
+/** Signs in in the browser and checks the server accepts the ID token. */
+async function signInWithOidc(credentials: Credentials, url: string, settings: OidcSettings): Promise<OidcSession | undefined> {
+	let session: OidcSession;
+	try {
+		session = await vscode.window.withProgress(
+			{
+				location: vscode.ProgressLocation.Notification,
+				title: `VS Tunnel: signing in to ${url} in your browser`,
+				cancellable: true,
+			},
+			(_progress, cancellation) => {
+				const controller = new AbortController();
+				cancellation.onCancellationRequested(() => controller.abort());
+				// Passed as a string, which the editor opens as is: a Uri is opened as
+				// encodeURI(uri.toString(true)), which decodes the query string first and so
+				// breaks values that need their escapes.
+				const openBrowser = async (authorizationUrl: string) =>
+					vscode.env.openExternal(authorizationUrl as unknown as vscode.Uri);
+				return oidcSignIn(url, settings, openBrowser, controller.signal);
+			},
+		);
+		await new ServerApi(url, session.idToken).listTunnels();
+	} catch (err) {
+		void vscode.window.showErrorMessage(`Sign in failed: ${errorMessage(err)}`);
+		return undefined;
+	}
+	await credentials.storeSession(session);
+	void vscode.window.showInformationMessage(`Signed in to ${url} as ${session.account}.`);
+	return session;
 }
 
 interface TargetItem extends vscode.QuickPickItem {
 	readonly target: string;
 }
 
-async function pickAndConnect(secrets: vscode.SecretStorage, log: vscode.LogOutputChannel): Promise<void> {
+async function pickAndConnect(credentials: Credentials, log: vscode.LogOutputChannel): Promise<void> {
 	const items: TargetItem[] = [];
-	const api = await serverApi(secrets);
+	let api: ServerApi | undefined;
+	try {
+		api = await serverApi(credentials);
+	} catch (err) {
+		void vscode.window.showErrorMessage(errorMessage(err));
+	}
 	if (api) {
 		try {
 			for (const tunnel of await api.listTunnels()) {
@@ -354,13 +413,20 @@ interface TokenChoice extends vscode.QuickPickItem {
 }
 
 /** Copies a link that opens a tunnel's folder, naming the server and optionally carrying the token. */
-async function copyLink(secrets: vscode.SecretStorage): Promise<void> {
+async function copyLink(credentials: Credentials): Promise<void> {
 	const url = serverUrl();
-	const token = await signedInToken(secrets);
-	if (!url || !token) {
+	let credential: Credential | undefined;
+	try {
+		credential = await signedIn(credentials);
+	} catch (err) {
+		void vscode.window.showErrorMessage(errorMessage(err));
+		return;
+	}
+	if (!credential) {
 		void vscode.window.showWarningMessage('Not signed in. Run "VS Tunnel: Sign In" first.');
 		return;
 	}
+	const token = credential.token;
 	let tunnels: TargetItem[];
 	try {
 		tunnels = (await new ServerApi(url, token).listTunnels())
@@ -397,7 +463,10 @@ async function copyLink(secrets: vscode.SecretStorage): Promise<void> {
 		[
 			{
 				label: 'Include My Access Token',
-				detail: 'Opens without signing in. Anyone who gets the link can act as you on the server.',
+				detail:
+					credential.kind === 'oidc'
+						? `Opens without signing in until the token expires (${new Date(credential.session.expiresAt).toLocaleString()}). Until then, anyone who gets the link can act as you on the server.`
+						: 'Opens without signing in. Anyone who gets the link can act as you on the server.',
 				includeToken: true,
 			},
 			{
@@ -420,22 +489,98 @@ async function copyLink(secrets: vscode.SecretStorage): Promise<void> {
 	);
 }
 
+function toAuthenticationSession(session: OidcSession): vscode.AuthenticationSession {
+	return {
+		id: `${session.issuer}#${session.subject}`,
+		accessToken: session.idToken,
+		account: { id: session.subject, label: session.account },
+		scopes: session.scopes,
+	};
+}
+
+/**
+ * Shows an OIDC sign-in in the editor's Accounts menu, where the user can also sign out.
+ * Signing in with a token is not an account there.
+ */
+class AccountProvider implements vscode.AuthenticationProvider, vscode.Disposable {
+	private readonly changes = new vscode.EventEmitter<vscode.AuthenticationProviderAuthenticationSessionsChangeEvent>();
+	readonly onDidChangeSessions = this.changes.event;
+	private shown?: vscode.AuthenticationSession;
+	private readonly subscription: vscode.Disposable;
+
+	constructor(
+		private readonly credentials: Credentials,
+		secrets: vscode.SecretStorage,
+		private readonly signIn: () => Promise<void>,
+	) {
+		// Fires for changes made by other windows too.
+		this.subscription = secrets.onDidChange((event) => {
+			if (event.key === OIDC_SECRET) {
+				void this.update();
+			}
+		});
+		void this.update();
+	}
+
+	async getSessions(): Promise<vscode.AuthenticationSession[]> {
+		const session = await this.credentials.session();
+		return session ? [toAuthenticationSession(session)] : [];
+	}
+
+	async createSession(): Promise<vscode.AuthenticationSession> {
+		await this.signIn();
+		const [session] = await this.getSessions();
+		if (!session) {
+			throw new Error('Not signed in to a tunnel server with an identity provider.');
+		}
+		return session;
+	}
+
+	async removeSession(): Promise<void> {
+		await this.credentials.signOut();
+	}
+
+	private async update(): Promise<void> {
+		const [current] = await this.getSessions();
+		const shown = this.shown;
+		this.shown = current;
+		if (shown?.id === current?.id && shown?.accessToken === current?.accessToken) {
+			return;
+		}
+		const same = shown !== undefined && current !== undefined && shown.id === current.id;
+		this.changes.fire({
+			added: current && !same ? [current] : [],
+			removed: shown && !same ? [shown] : [],
+			changed: same ? [current] : [],
+		});
+	}
+
+	dispose(): void {
+		this.subscription.dispose();
+		this.changes.dispose();
+	}
+}
+
 let resolver: Resolver | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
 	const log = vscode.window.createOutputChannel('VS Tunnel', { log: true });
-	resolver = new Resolver(context.secrets, log);
+	const credentials = new Credentials(context.secrets);
+	resolver = new Resolver(credentials, log);
 	const active = resolver;
+	const accounts = new AccountProvider(credentials, context.secrets, () => signIn(credentials));
 	context.subscriptions.push(
 		log,
+		accounts,
+		vscode.authentication.registerAuthenticationProvider(AUTH_PROVIDER_ID, 'VS Tunnel', accounts),
 		vscode.workspace.registerRemoteAuthorityResolver(AUTHORITY_PREFIX, {
 			resolve: (authority, resolverContext) => active.resolve(authority, resolverContext),
 		}),
-		vscode.commands.registerCommand('vstunnel.connect', () => pickAndConnect(context.secrets, log)),
-		vscode.commands.registerCommand('vstunnel.copyLink', () => copyLink(context.secrets)),
-		vscode.commands.registerCommand('vstunnel.signIn', () => signIn(context.secrets)),
+		vscode.commands.registerCommand('vstunnel.connect', () => pickAndConnect(credentials, log)),
+		vscode.commands.registerCommand('vstunnel.copyLink', () => copyLink(credentials)),
+		vscode.commands.registerCommand('vstunnel.signIn', () => signIn(credentials)),
 		vscode.commands.registerCommand('vstunnel.signOut', async () => {
-			await context.secrets.delete(TOKEN_SECRET);
+			await credentials.signOut();
 			if (process.env.VSTUNNEL_TOKEN?.trim()) {
 				void vscode.window.showWarningMessage(
 					'Signed out, but the VSTUNNEL_TOKEN environment variable is set for this editor, so connections still use it.',

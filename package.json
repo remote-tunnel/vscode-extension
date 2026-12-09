@@ -24,7 +24,8 @@
   ],
   "main": "./out/extension.js",
   "activationEvents": [
-    "onResolveRemoteAuthority:vstunnel"
+    "onResolveRemoteAuthority:vstunnel",
+    "onAuthenticationRequest:vstunnel"
   ],
   "contributes": {
     "commands": [
@@ -54,6 +55,12 @@
         "category": "VS Tunnel"
       }
     ],
+    "authentication": [
+      {
+        "id": "vstunnel",
+        "label": "VS Tunnel"
+      }
+    ],
     "configuration": {
       "title": "VS Tunnel",
       "properties": {
@@ -61,7 +68,7 @@
           "type": "string",
           "scope": "application",
           "default": "",
-          "markdownDescription": "Base URL of the tunnel server, for example `https://tunnel.example.com`. The access token is stored separately with **VS Tunnel: Sign In**."
+          "markdownDescription": "Base URL of the tunnel server, for example `https://tunnel.example.com`. **VS Tunnel: Sign In** signs in with the server's identity provider in the browser, or, on a server without one, stores an access token."
         },
         "vstunnel.dev.targets": {
           "type": "object",
