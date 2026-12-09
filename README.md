@@ -80,6 +80,31 @@ repository, which runs this extension's tunnel code against the real server and 
    start the VS Code Server that matches this editor's commit.
 4. Hands each server connection to the editor as a managed connection.
 
+```mermaid
+flowchart LR
+  win["Remote window<br/>vscode-remote://vstunnel+name/path"]
+  ext["extension.ts<br/>remote authority resolver"]
+  auth["authority.ts<br/>tunnel, server, token"]
+  api["serverApi.ts<br/>management API client"]
+  conn["tunnelConnection.ts<br/>Dev Tunnels SDK"]
+  ctl["controlClient.ts<br/>serve, servermsg"]
+  prog["setupProgress.ts<br/>download progress"]
+  srv["tunnel-server"]
+  agent["tunnel-agent"]
+  win --> ext
+  ext --> auth
+  ext --> api
+  api -- "HTTPS /tunnels" --> srv
+  ext --> conn
+  conn -- "WSS relay, then SSH" --> agent
+  conn -- "stream to port 31545" --> ctl
+  ctl -- "serverlog" --> prog
+  ctl -- "ManagedMessagePassing" --> win
+```
+
+The [remote-tunnel README](https://github.com/remote-tunnel/remote-tunnel#how-it-works)
+shows the whole system and the order of the messages.
+
 ## License
 
 [Apache License 2.0](LICENSE).
