@@ -14,9 +14,8 @@ This project is not affiliated with or endorsed by Microsoft.
 ## Requirements
 
 - An editor built from Code - OSS, version 1.107 or later: VSCodium, VS Code, Cursor or
-  Antigravity IDE. The agent fetches the server of the editor that connects; for all but
-  VSCodium, whose server is free software, its host must have accepted that server's
-  license (`-accept-server-license-terms`, or `spec.vscode.acceptLicenses` of a Workspace).
+  Antigravity IDE. The agent fetches the server of the editor that connects and starts it
+  with its license accepted; only VSCodium's server is free software.
 - A running `tunnel-server` and a `tunnel-agent` started with `-vscode` on the machine to
   connect to.
 
