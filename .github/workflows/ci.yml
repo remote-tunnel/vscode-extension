@@ -56,6 +56,18 @@ jobs:
           npm run compile
       # Runs this extension's tunnel code against the real server and agent. The test
       # skips itself when it finds no extension, so a skip fails the job.
+      # Signs in to the real server with a fake OpenID Connect provider. The test skips
+      # itself without TUNNEL_SERVER_BIN, so a skip fails the job.
+      - name: OIDC sign-in against tunnel-server
+        run: |
+          set -o pipefail
+          (cd remote-tunnel && go build -o "$RUNNER_TEMP/tunnel-server" ./cmd/tunnel-server)
+          cd vscode-extension
+          TUNNEL_SERVER_BIN="$RUNNER_TEMP/tunnel-server" node --test out/test/serverOidc.test.js | tee "$RUNNER_TEMP/oidc.log"
+          if ! grep -q '^# pass 1' "$RUNNER_TEMP/oidc.log"; then
+            echo "the OIDC sign-in test did not pass"
+            exit 1
+          fi
       - name: TestEndToEndWithTheExtension
         working-directory: remote-tunnel
         env:

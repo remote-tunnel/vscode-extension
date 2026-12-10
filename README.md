@@ -29,9 +29,15 @@ This project is not affiliated with or endorsed by Microsoft.
    "enable-proposed-api": ["vstunnel.vstunnel-remote"]
    ```
 
-2. Run **VS Tunnel: Sign In** and enter the server URL and your access token. The URL is
-   stored in the `vstunnel.serverUrl` setting; the token goes to the editor's secret
-   storage. Setting the `VSTUNNEL_TOKEN` environment variable for the editor works too.
+2. Run **VS Tunnel: Sign In** and enter the server URL, which is stored in the
+   `vstunnel.serverUrl` setting.
+   - If the server has an OpenID Connect provider (`/.well-known/remote-tunnel` names
+     one), the browser opens its sign-in page; afterwards the account shows in the
+     editor's Accounts menu. The extension keeps the ID token and refresh token in the
+     editor's secret storage and renews the ID token before it expires; when it can no
+     longer renew it, sign in again.
+   - Otherwise enter your access token, which goes to the editor's secret storage.
+     Setting the `VSTUNNEL_TOKEN` environment variable for the editor works too.
 3. Run **VS Tunnel: Connect to Tunnel...** and pick a tunnel.
 
 A remote window has the authority `vstunnel+<tunnel-id>`, so
@@ -70,6 +76,8 @@ downloads and starts a server matching the local VS Code for that purpose.
 
 `out/test/e2e/agentDriver.js` is driven by an end-to-end test in the remote-tunnel
 repository, which runs this extension's tunnel code against the real server and agent.
+`TUNNEL_SERVER_BIN=<path to tunnel-server> node --test out/test/serverOidc.test.js` signs
+in to a real server with a fake OpenID Connect provider.
 
 ## How it connects
 
